@@ -179,16 +179,16 @@ AIRSIM_SETTINGS_TEMPLATE = {
           "CaptureSettings": [
             {
               "ImageType": 0,
-              "Width": 1024,
-              "Height": 1024,
+              "Width": 256,
+              "Height": 256,
               "FOV_Degrees": 90,
               "AutoExposureMaxBrightness": 1,
               "AutoExposureMinBrightness": 0.03
             },
             {
               "ImageType": 2,
-              "Width": 1024,
-              "Height": 1024,
+              "Width": 256,
+              "Height": 256,
               "FOV_Degrees": 90,
               "AutoExposureMaxBrightness": 1,
               "AutoExposureMinBrightness": 0.03
@@ -205,16 +205,16 @@ AIRSIM_SETTINGS_TEMPLATE = {
           "CaptureSettings": [
             {
               "ImageType": 0,
-              "Width": 1024,
-              "Height": 1024,
+              "Width": 256,
+              "Height": 256,
               "FOV_Degrees": 90,
               "AutoExposureMaxBrightness": 1,
               "AutoExposureMinBrightness": 0.03
             },
             {
               "ImageType": 2,
-              "Width": 1024,
-              "Height": 1024,
+              "Width": 256,
+              "Height": 256,
               "FOV_Degrees": 90,
               "AutoExposureMaxBrightness": 1,
               "AutoExposureMinBrightness": 0.03
@@ -302,10 +302,6 @@ env_exec_path_dict = {
 }
 def create_drones(drone_num_per_env=1, show_scene=False, uav_mode=True) -> dict:
     airsim_settings = copy.deepcopy(AIRSIM_SETTINGS_TEMPLATE)
-    # AirSim's "ViewMode": "NoDisplay" disables the UE viewport window.
-    # When show_scene is requested, switch to a visible view mode.
-    if show_scene:
-        airsim_settings["ViewMode"] = "FlyWithMe"
     return airsim_settings
 
 
@@ -516,7 +512,7 @@ class EventHandler(object):
         p_s = []
         for index, (scen_id, gpu_id) in enumerate(scen_id_gpu_list):
             # airsim settings 4
-            airsim_settings = create_drones(show_scene=args.show_scene)
+            airsim_settings = create_drones()
             airsim_settings['ApiServerPort'] = int(ports[index])
             self.port_to_scene[ports[index]] = (scen_id, gpu_id)
             airsim_settings_write_content = json.dumps(airsim_settings)
@@ -530,12 +526,8 @@ class EventHandler(object):
                 p_s.append(None)
                 continue
             else:
-                render_flags = ""
-                if not args.show_scene:
-                    render_flags = "-RenderOffscreen "
-                subprocess_execute = "bash {} {}-NoSound -NoVSync -GraphicsAdapter={} -settings={} ".format(
+                subprocess_execute = "bash {} -RenderOffscreen -NoSound -NoVSync -GraphicsAdapter={} -settings={} ".format(
                     choose_env_exe_paths[index],
-                    render_flags,
                     gpu_id,
                     str(CWD_DIR / 'settings' / str(ports[index]) / 'settings.json'),
                 )
@@ -573,15 +565,11 @@ class EventHandler(object):
         scene_id, gpu_id = self.port_to_scene[port]
         env_info = env_exec_path_dict.get(scene_id)
         env_path = os.path.join(args.root_path, env_info['exec_path'], env_info['bash_name'] + '.sh')
-        render_flags = ""
-        if not args.show_scene:
-            render_flags = "-RenderOffscreen "
-        subprocess_execute = "bash {} {}-NoSound -NoVSync -GraphicsAdapter={} -settings={} ".format(
-            env_path,
-            render_flags,
-            gpu_id,
-            str(CWD_DIR / 'settings' / str(port) / 'settings.json'),
-        )
+        subprocess_execute = "bash {} -RenderOffscreen -NoSound -NoVSync -GraphicsAdapter={} -settings={} ".format(
+                    env_path,
+                    gpu_id,
+                    str(CWD_DIR / 'settings' / str(port) / 'settings.json'),
+                )
         time.sleep(1)
         print(subprocess_execute)
         
@@ -592,6 +580,12 @@ class EventHandler(object):
                     )
         
     def reopen_scenes(self, ip: str, scen_id_gpu_list: list):
+        # 添加这块代码是为了处理bytes类型的问题
+        def _to_str(x):
+            return x.decode("utf-8") if isinstance(x, (bytes, bytearray)) else x
+        ip = _to_str(ip)
+        scen_id_gpu_list = [(_to_str(s), g) for (s, g) in scen_id_gpu_list]
+
         print(
             "{}\tSTART reopen_scenes".format(
                 str(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())),
@@ -600,25 +594,25 @@ class EventHandler(object):
         try:
             print(scen_id_gpu_list)
             ip = ip
-            # for item in scen_id_gpu_list:
-            #     try:
-            #         item[0] = item[0]
-            #     except:
-            #         pass
-            #     # item[0] = item[0].decode('utf-8')
-            # result = self._open_scenes(ip, scen_id_gpu_list)
             for item in scen_id_gpu_list:
-                if isinstance(item[0], bytes):
-                    item[0] = item[0].decode('utf-8')
+                try:
+                    item[0] = item[0]
+                except:
+                    pass
+                # item[0] = item[0].decode('utf-8')
             result = self._open_scenes(ip, scen_id_gpu_list)
         except Exception as e:
-            print(e)
-            exe_type, exe_value, exe_traceback = sys.exc_info()
-            exe_info_list = traceback.format_exception(
-                exe_type, exe_value, exe_traceback)
-            tracebacks = ''.join(exe_info_list)
-            print('traceback:', tracebacks)
-            result = False, None
+            # print(e)
+            # exe_type, exe_value, exe_traceback = sys.exc_info()
+            # exe_info_list = traceback.format_exception(
+            #     exe_type, exe_value, exe_traceback)
+            # tracebacks = ''.join(exe_info_list)
+            # print('traceback:', tracebacks)
+            err = {
+                "err": repr(e),
+                "trace": traceback.format_exc(),
+            }
+            result = False, err
         print(
             "{}\tEND reopen_scenes".format(
                 str(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())),
@@ -695,11 +689,6 @@ if __name__ == '__main__':
         default="/nfs/airport/airdrone/",
         help='root dir for env path'
     ) 
-    parser.add_argument(
-        "--show_scene",
-        action="store_true",
-        help="Launch UE/AirSim with a visible viewport window (disables NoDisplay and -RenderOffscreen).",
-    )
     args = parser.parse_args()
 
 

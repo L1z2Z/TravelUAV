@@ -289,9 +289,15 @@ class AirVLNENV:
                 self.simulator_tool.run_call()
                 break
             except Exception as e:
+                import traceback
+                print("Ping exception:", repr(e))
+                traceback.print_exc()
                 logger.error("启动场景失败 {}".format(e))
                 time.sleep(3)
             except:
+                import traceback
+                print("Ping exception:", repr(e))
+                traceback.print_exc()
                 logger.error('启动场景失败')
                 time.sleep(3)
 

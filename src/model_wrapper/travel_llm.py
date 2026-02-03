@@ -6,7 +6,7 @@ from src.vlnce_src.dino_monitor_online import DinoMonitor
 
 class TravelModelWrapper(BaseModelWrapper):
     def __init__(self, model_args, data_args):
-        self.tokenizer, self.model, self.image_processor = load_model(model_args)
+        self.tokenizer, self.model, self.image_processor = load_model(model_args)   # self.model = LlavaLlamaAttForCausalLM
         self.traj_model = load_traj_model(model_args)
         self.model.to(torch.bfloat16)
         self.traj_model.to(dtype=torch.bfloat16, device=self.model.device)
@@ -29,6 +29,14 @@ class TravelModelWrapper(BaseModelWrapper):
             )
             inputs.append(input_item)
             rot_to_targets.append(rot_to_target)
+        '''
+        inputs [batch_size = 2] = 2 * dict(
+                                        input_ids=input_ids_pad_wp,
+                                        labels=targets_pad_wp,                              
+                                        prompt=guided_prompt,                               # 任务指令
+                                        instruction_input_ids=guided_prompt_token_ids,      # 需要储存的 ids
+                                    )
+        '''
         batch = inputs_to_batch(tokenizer=self.tokenizer, instances=inputs)
 
         inputs_device = {k: v.to(self.model.device) for k, v in batch.items() 
@@ -42,8 +50,9 @@ class TravelModelWrapper(BaseModelWrapper):
         
         return inputs_device, rot_to_targets
 
+    # 重点
     def run_llm_model(self, inputs):
-        waypoints_llm = self.model(**inputs).cpu().to(dtype=torch.float32).numpy()
+        waypoints_llm = self.model(**inputs).cpu().to(dtype=torch.float32).numpy()      # LlavaLlamaAttForCausalLM.forward(), inputs = 上面两行prepare_inputs() 输出的 inputs_device
         waypoints_llm_new = []
         for waypoint in waypoints_llm:
             waypoint_new = waypoint[:3] / (1e-6 + np.linalg.norm(waypoint[:3])) * waypoint[3]

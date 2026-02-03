@@ -46,7 +46,7 @@ def eval(model_wrapper: BaseModelWrapper, assist: Assist, eval_env: AirVLNENV, e
                 is_terminate = batch_state.check_batch_termination(t)
                 if is_terminate:
                     break
-                
+                # 重点
                 refined_waypoints = model_wrapper.run(inputs=inputs, episodes=batch_state.episodes, rot_to_targets=rot_to_targets)
                 eval_env.makeActions(refined_waypoints)
                 outputs = eval_env.get_obs()

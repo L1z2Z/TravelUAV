@@ -498,13 +498,14 @@ class LLaMAVIDMetaForCausalLM(ABC):
         else:
             long_video = False
 
+        # import pdb; pdb.set_trace()
         if type(images) is list or images.ndim == 5:
             # 32, 5, 3, 224, 224
             # not reseshape for long video
             if not long_video:
                 images = [image if len(image.shape) == 4 else image.unsqueeze(0) for image in images]
             image_counts = [image.shape[0] for image in images]
-            concat_images = torch.cat(images, dim=0)
+            concat_images = torch.cat(images, dim=0)    # [batch_size*5, 3, 224, 224]
             # 160, 3, 224, 224
             image_features = self.encode_images(concat_images, prompts, image_counts, long_video=long_video)
             if long_video:

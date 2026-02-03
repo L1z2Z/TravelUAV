@@ -289,15 +289,23 @@ def prepare_data_to_inputs(episodes, tokenizer, image_processor, data_args, targ
     cur_pos = ','.join([str(round(x, 1)) for x in cur_pos])
     # print('stage:', stage,'delta:', delta, 'cur_pos:', cur_pos)
     sources = preprocess_multimodal(copy.deepcopy([conversation]), data_args, stage=stage, delta=delta, cur_pos=cur_pos)
-    # 要检查preprocess里面有没有进入preprocess_imgsp_uav(目标是获取instruction_input_ids)
-    import pdb; pdb.set_trace()
-    # 要检查preprocess里面有没有进入preprocess_imgsp_uav(目标是获取instruction_input_ids)
+    # 要检查preprocess里面有没有进入preprocess_imgsp_uav(目标是获取instruction_input_ids)   !!OK!!
+    # import pdb; pdb.set_trace()
+    # 要检查preprocess里面有没有进入preprocess_imgsp_uav(目标是获取instruction_input_ids)   !!OK!!
     data_dict = preprocess(
         sources,
         tokenizer,
         has_image=True,
         prompt=input_prompt,
         refine_prompt=refine_prompt)
+    '''
+    dict(
+        input_ids=input_ids_pad_wp,
+        labels=targets_pad_wp,                              
+        prompt=guided_prompt,                               # 任务指令
+        instruction_input_ids=guided_prompt_token_ids,      # 需要储存的 ids
+    )
+    '''
     if 'prompt' in data_dict:
         prompt = data_dict['prompt']
     else:

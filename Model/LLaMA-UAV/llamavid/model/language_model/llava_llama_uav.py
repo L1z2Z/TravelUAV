@@ -47,7 +47,53 @@ class CosineDirectionLoss(nn.Module):
         loss = 1 - cosine_sim
         return loss.mean()
     
-
+'''
+(Pdb) self.config
+LlamaConfig {
+  "_name_or_path": "./Model/LLaMA-UAV/model_zoo/vicuna-7b-v1.5",
+  "architectures": [
+    "LlamaForCausalLM"
+  ],
+  "bert_type": "qformer_pretrain_freeze",
+  "bos_token_id": 1,
+  "compress_type": "mean",
+  "eos_token_id": 2,
+  "freeze_mm_mlp_adapter": false,
+  "hidden_act": "silu",
+  "hidden_size": 4096,
+  "image_aspect_ratio": "square",
+  "image_grid_pinpoints": null,
+  "image_processor": "./Model/LLaMA-UAV/llamavid/processor/clip-patch14-224",
+  "initializer_range": 0.02,
+  "intermediate_size": 11008,
+  "max_position_embeddings": 4096,
+  "max_token": 2048,
+  "mm_hidden_size": 1408,
+  "mm_projector_type": "mlp2x_gelu",
+  "mm_use_im_patch_token": false,
+  "mm_use_im_start_end": false,
+  "mm_vision_select_feature": "patch",
+  "mm_vision_select_layer": -2,
+  "mm_vision_tower": "./Model/LLaMA-UAV/model_zoo/LAVIS/eva_vit_g.pth",
+  "model_path": "./Model/LLaMA-UAV/work_dirs/llama-vid-7b-pretrain-224-uav-full-data-lora32",
+  "model_type": "llama",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 32,
+  "num_key_value_heads": 32,
+  "num_query": 32,
+  "pad_token_id": 0,
+  "pretraining_tp": 1,
+  "rms_norm_eps": 1e-05,
+  "rope_scaling": null,
+  "tie_word_embeddings": false,
+  "torch_dtype": "float16",
+  "transformers_version": "4.31.0",
+  "tune_mm_mlp_adapter": true,
+  "use_cache": true,
+  "use_mm_proj": true,
+  "vocab_size": 32002
+}
+'''
 class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
     config_class = LlavaConfig
     def __init__(self, config, **model_args):
@@ -77,7 +123,10 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         self.waypoint_loss_scale = 1.0
         self.special_token_dict = None
 
+        # Initialize Memory Manager
         self.memory_manager = MemoryManager()
+        self.mem_proj = nn.Linear(4096, 4096)
+        self.mem_gate = nn.Linear(2*4096, 4096)
         # Initialize weights and apply final processing
         self.post_init()
     
@@ -174,17 +223,13 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         hidden_states = outputs[0]
 
         '''prepare working memory'''
-        import pdb; pdb.set_trace()
+        # import pdb; pdb.set_trace()
 
-        # ---------- PDB manual debug (copy/paste into pdb) ----------
-        # 1) Print prompts as raw text
-        # print("=== prompts (raw) ===")
-        # if prompts is None:
-        #     print(None)
-        # else:
-        #     print("\n---\n".join(prompts))
+        # ----------  debug ----------
+        # len(prompts) = batch_size
+        # instruction_input_ids = tokenizer 编码后的 prompts，shape = [batch_size, seq_len]
         #
-        # 2) Tokenize prompts with the tokenizer used for instruction_input_ids
+        # --- Tokenize prompts with the tokenizer used for instruction_input_ids ---
         #    (This creates check_instruction_ids for manual comparison)
         # from transformers import AutoTokenizer
         # tok_path = getattr(self.config, "_name_or_path", None) or getattr(self.config, "name_or_path", None)
@@ -199,19 +244,15 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
         # ).input_ids
         # print("=== check_instruction_ids ===")
         # print(check_instruction_ids)
-        #
-        # 3) Print instruction_input_ids (provided by wrapper)
-        # print("=== instruction_input_ids ===")
-        # print(instruction_input_ids)
         # -----------------------------------------------------------
 
-        # 查看一下instruction_input_ids是不是想要的prompts
+        # 查看一下instruction_input_ids是不是想要的prompts  !!OK!!
         '''prepare working memory'''
         # Update working memory with semantic tokens pooled from prefix (pre-waypoint) hidden states.
         # This is single-forward and reduces wp/action leakage due to the causal mask.
-        if raw_image_features is not None:
+        if raw_image_features is not None:  # raw_image_features: [batch_size*5 = 10, num_patches = 257, feature_dim = 1408]
             with torch.no_grad():
-                B, S = labels.shape
+                B, S = labels.shape     # [2, 321]
                 wp_mask = labels == WAYPOINT_LABEL_TOKEN  # [B,S]
                 has_wp = wp_mask.any(dim=1) # [B] 每个batch有wp则为True
                 first_wp = torch.where(
@@ -237,12 +278,19 @@ class LlavaLlamaAttForCausalLM(LlamaUAVForCausalLM, LLaMAVIDMetaForCausalLM):
                 instruction_embeds=instruction_embeds,
                 instruction_attention_mask=instruction_attention_mask,
             )
+        '''route working memory'''
+        self.memory_manager.route_working_memory()
 
-
-        waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]     
-        predicted_waypoints = self.forward_waypoint(waypoints_feat)
+        # TODO: 门控改成cross-attn
+        fused_sem = self.memory_manager.retrieve_memory() # [B, n_sem, D]
+        mem_vec = fused_sem.mean(dim=1) # [B, D]
+        delta = self.mem_proj(mem_vec)  # [B, D]
+        waypoints_feat = hidden_states[labels == WAYPOINT_LABEL_TOKEN]     # [B, 4096]  每个batch倒数第二个token是waypoint token
+        gate = torch.sigmoid(self.mem_gate(torch.cat([waypoints_feat, mem_vec], dim=-1)))  # [B, 4096]
+        #waypoints_feat = waypoints_feat + gate * delta  # [B, 4096]
+        predicted_waypoints = self.forward_waypoint(waypoints_feat)         # [2, 4]
         
-        if waypoints is None and return_waypoints:
+        if waypoints is None and return_waypoints:      
             return predicted_waypoints
         
         loss = None

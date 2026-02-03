@@ -193,6 +193,7 @@ class AirVLNSimulatorClientTool:
             result = socket_client.call('reopen_scenes', socket_client.address._host, list(zip(self.machines_info[index]['open_scenes'], self.machines_info[index]['gpus'])))
             if result[0] == False:
                 logger.error(f'打开场景失败，机器: {socket_client.address._host}:{socket_client.address._port}')
+                logger.error(f"打开场景失败，server返回: {result[1]}")
                 raise Exception('打开场景失败')
             assert len(result[1]) == 2, '打开场景失败'
             print('waiting for airsim connection...')
@@ -483,36 +484,145 @@ class AirVLNSimulatorClientTool:
         return True
     
     def getImageResponses(self, cameras=['FrontCamera', 'LeftCamera', 'RightCamera', 'RearCamera', 'DownCamera'], poses=None):
+        # ---- 1) 为同一个 AirSim Server(同一 ip:port) 做互斥，避免并发 RPC 抢占 ----
+        _rpc_locks = {}
+        _rpc_locks_guard = threading.Lock()
+
+        def _get_server_key(airsim_client):
+            # 尽量从 msgpackrpc.Client 里取 address；取不到就退化为对象 id
+            rpc = getattr(airsim_client, "client", None)
+            addr = None
+            if rpc is not None:
+                addr = getattr(rpc, "_address", None) or getattr(rpc, "address", None)
+            host = getattr(addr, "host", None) if addr is not None else None
+            port = getattr(addr, "port", None) if addr is not None else None
+            if host is not None and port is not None:
+                return (host, int(port))
+            return ("unknown", id(rpc) if rpc is not None else id(airsim_client))
+
+        def _get_lock_for_client(airsim_client):
+            key = _get_server_key(airsim_client)
+            with _rpc_locks_guard:
+                if key not in _rpc_locks:
+                    _rpc_locks[key] = threading.Lock()
+                return _rpc_locks[key]
+
+        def _set_rpc_timeout(airsim_client, timeout_sec: float):
+            rpc = getattr(airsim_client, "client", None)
+            if rpc is None:
+                return
+            # 兼容不同 msgpackrpc 版本字段
+            for name in ("timeout", "_timeout"):
+                if hasattr(rpc, name):
+                    try:
+                        setattr(rpc, name, timeout_sec)
+                    except Exception:
+                        pass
+
+        def _recreate_rpc_client_if_possible(airsim_client, timeout_sec: float):
+            """
+            有些环境里一次超时后 msgpackrpc client 会进入“半死状态”，重建能恢复。
+            """
+            try:
+                import msgpackrpc
+            except Exception:
+                return  # 没装/不可用就跳过
+
+            rpc = getattr(airsim_client, "client", None)
+            if rpc is None:
+                return
+            addr = getattr(rpc, "_address", None) or getattr(rpc, "address", None)
+            host = getattr(addr, "host", None) if addr is not None else None
+            port = getattr(addr, "port", None) if addr is not None else None
+            if host is None or port is None:
+                return
+
+            try:
+                airsim_client.client = msgpackrpc.Client(
+                    msgpackrpc.Address(host, int(port)),
+                    timeout=timeout_sec,
+                    pack_encoding='utf-8',
+                    unpack_encoding='utf-8'
+                )
+            except Exception:
+                pass
+
         def _getImages(airsim_client: airsim.VehicleClient):
             if airsim_client is None:
                 raise Exception('client is None.')
-                return None, None
+
+            # 你可以把 timeout 设大一些，避免偶发卡顿直接失败
+            timeout_sec = 180
+            _set_rpc_timeout(airsim_client, timeout_sec)
+
+            lock = _get_lock_for_client(airsim_client)
+
             time_sleep_cnt = 0
             while True:
                 try:
-                    ImageRequest = []
-                    for camera_name in cameras:
-                        ImageRequest.append(airsim.ImageRequest(camera_name, airsim.ImageType.Scene, pixels_as_float=False, compress=False))
-                        ImageRequest.append(airsim.ImageRequest(camera_name, airsim.ImageType.DepthPerspective, pixels_as_float=True, compress=False))
-                    image_datas = airsim_client.simGetImages(requests=ImageRequest)
                     images, depth_images = [], []
-                    for idx, camera_name in enumerate(cameras):
-                        rgb_resp = image_datas[2 * idx]
-                        image = np.frombuffer(rgb_resp.image_data_uint8, dtype=np.uint8).reshape(rgb_resp.height, rgb_resp.width, 3)
-                        depth_resp = image_datas[2* idx + 1]
-                        depth_img_in_meters = airsim.list_to_2d_float_array(depth_resp.image_data_float, depth_resp.width, depth_resp.height)
-                        depth_image = (np.clip(depth_img_in_meters, 0, 100) / 100 * 255).astype(np.uint8)
-                        images.append(image)
-                        depth_images.append(depth_image)
-                    break
+
+                    # ---- 2) 拆包：每次只取一个相机的 RGB+Depth ----
+                    # ---- 3) 同一 server 串行请求：降低并发导致的阻塞/超时 ----
+                    with lock:
+                        for camera_name in cameras:
+                            # 每个相机自己带重试（比整组重试更省时间）
+                            per_cam_ok = False
+                            for _ in range(3):
+                                try:
+                                    reqs = [
+                                        airsim.ImageRequest(camera_name, airsim.ImageType.Scene,
+                                                            pixels_as_float=False, compress=True),
+                                        airsim.ImageRequest(camera_name, airsim.ImageType.DepthPerspective,
+                                                            pixels_as_float=True, compress=False)
+                                    ]
+                                    resp = airsim_client.simGetImages(reqs)
+
+                                    rgb_resp = resp[0]
+                                    depth_resp = resp[1]
+
+                                    # RGB：compress=True -> PNG bytes；cv2 解码后默认 BGR，这里转 RGB
+                                    png = np.frombuffer(rgb_resp.image_data_uint8, dtype=np.uint8)
+                                    bgr = cv2.imdecode(png, cv2.IMREAD_COLOR)
+                                    if bgr is None:
+                                        raise Exception(f"cv2.imdecode failed for camera {camera_name}")
+                                    image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+                                    # 深度：保持你原始逻辑（米 -> 0..255 uint8）
+                                    depth_in_meters = airsim.list_to_2d_float_array(
+                                        depth_resp.image_data_float, depth_resp.width, depth_resp.height
+                                    )
+                                    depth_image = (np.clip(depth_in_meters, 0, 100) / 100 * 255).astype(np.uint8)
+
+                                    images.append(image)
+                                    depth_images.append(depth_image)
+                                    per_cam_ok = True
+                                    break
+
+                                except Exception as e:
+                                    # 单相机重试：轻微退避
+                                    time.sleep(0.2)
+
+                            if not per_cam_ok:
+                                raise Exception(f"camera {camera_name} 获取失败（连续重试仍超时/异常）")
+
+                    return images, depth_images
+
                 except Exception as e:
                     time_sleep_cnt += 1
                     logger.error("图片获取错误: " + str(e))
                     logger.error('time_sleep_cnt: {}'.format(time_sleep_cnt))
-                    time.sleep(1)
-                if time_sleep_cnt > 10:
-                    raise Exception('图片获取失败')
-            return images, depth_images
+
+                    # ---- 4) 超时后做“连接自愈”：重建 rpc client + 再设 timeout ----
+                    _recreate_rpc_client_if_possible(airsim_client, timeout_sec)
+                    _set_rpc_timeout(airsim_client, timeout_sec)
+
+                    # 退避，避免一直把 server 打爆
+                    time.sleep(min(2 ** (time_sleep_cnt - 1), 8))
+
+                    if time_sleep_cnt > 10:
+                        raise Exception('图片获取失败') from e
+
 
         threads = []
         thread_results = []
@@ -570,7 +680,7 @@ class AirVLNSimulatorClientTool:
                     break
                 except Exception as e:
                     time_sleep_cnt += 1
-                    logger.error("图片获取错误: " + str(e))
+                    logger.error("Record图片获取错误: " + str(e))
                     logger.error('time_sleep_cnt: {}'.format(time_sleep_cnt))
                     time.sleep(1)
                 if time_sleep_cnt > 10:

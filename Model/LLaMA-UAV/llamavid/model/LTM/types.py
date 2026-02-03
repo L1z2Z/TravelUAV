@@ -19,6 +19,7 @@ class Anchor:
     y:float
     z:float
     yaw:float = 0.0
+    score: float = 0.0 
     frame_id:int = 0
 
     def location_as_tensor(self):
@@ -98,9 +99,16 @@ class WorkingMemoryGenerator(nn.Module):
         semantic_key_padding_mask: Optional[torch.Tensor] = None,
         anchor: Optional[list[Anchor]] = None,
     ) -> WorkingMemory:
-        B, _, _ = raw_image_features.shape # B x P x D_in
+        N, P, D_vis = raw_image_features.shape # B*5 x P x D_vis     # N = B * 5
+        B = semantic_feature.shape[0] # B
+        if N != B * 5:
+            raise ValueError(f"Expected raw_image_features batch size to be 5 * {B}, got {N}")
+        x = raw_image_features.reshape(B, 5, P, D_vis).flatten(1, 2)  # [B, 5*P, D_vis]
+        if anchor is not None and len(anchor) != B:
+            raise ValueError(f"Expected anchor length {B}, got {len(anchor)}")
 
-        I = self.proj(raw_image_features)  # B x P x d_llm
+
+        I = self.proj(x)  # B x (5*P) x d_llm
         I = self.vision_ln(I)
         S = semantic_feature  # B x S_len x d_llm
 
@@ -146,8 +154,7 @@ class TaskMemoryNode:
     anchors: list[Anchor] = field(default_factory=list)     # 时间步和位置信息
     M_sem: list[Any] = field(default_factory=list)
     M_env: list[Any] = field(default_factory=list)
-    M_act: list[Any] = field(default_factory=list)
-    score: float = 0.0
+    M_act: list[Any] = field(default_factory=list)                                
     #orientation_change: float                               # 航向改变角度
     #types: list[bool] = field(default_factory=list)         # True表示landmark；False表示航向大幅改变
     #trigger_score: float = 0.0
@@ -183,23 +190,37 @@ class TaskMemoryGraph:
     def num_nodes(self) -> int:
         return len(self.nodes)
 
+    def initialize(self, anchor:Anchor, m_sem:Any, m_env:Any, m_act:Any, type:bool=True):
+        """Initialize the task memory graph with the first node."""
+        first_node = TaskMemoryNode(
+            node_id=0,
+            visit_history=[0],
+            anchors=[anchor],
+            M_sem=[m_sem],
+            M_env=[m_env],
+            M_act=[m_act],
+        )
+        self.nodes.append(first_node)
+        self.neighbors.append(set())
+        self.nodes_sequence.append(0)
+
     def _pool_env(self, m_env: Any) -> torch.Tensor:
-        """Convert stored env memory to a [H] or [B,H] tensor for aggregation."""
+        """Normalize stored env memory to shape [1, n_env, D] for aggregation."""
         if isinstance(m_env, list) and len(m_env) > 0:
             m_env = m_env[-1]
         if not isinstance(m_env, torch.Tensor):
             raise TypeError(f"M_env must be torch.Tensor, got {type(m_env)}")
 
-        # Common shapes:
-        # - [B, n_env, H] from working memory generator
-        # - [B, H]
-        # - [H]
+        # Expected common shapes:
+        # - [1, n_env, D] (preferred)
+        # - [B, n_env, D] -> reduce batch to 1
+        # - [n_env, D] -> add batch dim
         if m_env.dim() == 3:
-            return m_env.mean(dim=1)  # [B, H]
+            if m_env.shape[0] != 1:
+                m_env = m_env.mean(dim=0, keepdim=True)  # [1, n_env, D]
+            return m_env
         if m_env.dim() == 2:
-            return m_env  # [B, H]
-        if m_env.dim() == 1:
-            return m_env.unsqueeze(0)  # [1, H]
+            return m_env.unsqueeze(0)  # [1, n_env, D]
         raise ValueError(f"Unsupported M_env shape: {tuple(m_env.shape)}")
 
     def add_temporary_node(self, anchor:Anchor, m_sem:Any, m_env:Any, m_act:Any, type:bool=True):
@@ -236,12 +257,17 @@ class TaskMemoryGraph:
     def prune(self, window_length:int):
         # 将temporary_nodes合并为一个new_node
         self.temporary_nodes = self.temporary_nodes[ -window_length : ]  # 仅保留最近window_length个临时节点
-        max_score_node = max(self.temporary_nodes, key=lambda x: x.score)
-        topk_score_nodes = sorted(self.temporary_nodes, key=lambda x: x.score, reverse=True)[:3]
+        max_score_node = max(self.temporary_nodes, key=lambda x: x.anchors[0].score)
+        max_idx = next(i for i, node in enumerate(self.temporary_nodes) if node is max_score_node)
+        left = max(0, max_idx - 3)
+        right = min(len(self.temporary_nodes), max_idx + 3)
+        candidate_nodes = [self.temporary_nodes[i] for i in range(left, right) if i != max_idx]  # 最高分节点左3右2个节点
+        topk_score_nodes = sorted(candidate_nodes, key=lambda x: x.anchors[0].score, reverse=True)[:3] # k = 3
 
         # Aggregate env features across top-k temporary nodes.
-        pooled_envs = [self._pool_env(n.M_env) for n in topk_score_nodes]
-        env_mean = torch.stack(pooled_envs, dim=0).mean(dim=0)  # [B, H]
+        nodes_for_env = topk_score_nodes if len(topk_score_nodes) > 0 else [max_score_node]
+        pooled_envs = [self._pool_env(n.M_env) for n in nodes_for_env]
+        env_mean = torch.stack(pooled_envs, dim=0).mean(dim=0)  # [1, n_env, D]
 
         new_node = TaskMemoryNode(
             node_id = len(self.nodes),
@@ -250,7 +276,6 @@ class TaskMemoryGraph:
             M_sem = [max_score_node.M_sem[-1]],
             M_env = [env_mean],
             M_act = [max_score_node.M_act[-1]],
-            score = max_score_node.score,
         )
 
         # 检查new_node是否是旧节点

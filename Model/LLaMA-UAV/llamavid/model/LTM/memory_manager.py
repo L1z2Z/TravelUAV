@@ -40,15 +40,7 @@ class MemoryManager(nn.Module):
         self.instruction_embeds = instruction_embeds
         self.instruction_attention_mask = instruction_attention_mask
 
-    def _ensure_working_memory_generator(self, raw_image_features: torch.Tensor, d_llm: int):
-        if self.working_memory_generator is not None:
-            return
-
-        self.working_memory_generator = WorkingMemoryGenerator(
-            d_in=int(raw_image_features.shape[-1]),
-            d_llm=d_llm,
-            n_sem=2,
-        ).to(device=raw_image_features.device, dtype=raw_image_features.dtype)
+ 
 
     def update_working_memory(
         self,
@@ -58,7 +50,17 @@ class MemoryManager(nn.Module):
         semantic_key_padding_mask: Optional[torch.Tensor] = None,
         anchor: Anchor = None,
     ):
-        self._ensure_working_memory_generator(raw_image_features=raw_image_features, d_llm=d_llm)
+        def _ensure_working_memory_generator(self, raw_image_features: torch.Tensor, d_llm: int):
+            if self.working_memory_generator is not None:
+                return
+
+            self.working_memory_generator = WorkingMemoryGenerator(
+                d_in=int(raw_image_features.shape[-1]),
+                d_llm=d_llm,
+                n_sem=2,
+            ).to(device=raw_image_features.device, dtype=raw_image_features.dtype)
+
+        _ensure_working_memory_generator(self, raw_image_features=raw_image_features, d_llm=d_llm)
 
         if semantic_key_padding_mask is not None:
             semantic_key_padding_mask = semantic_key_padding_mask.to(device=raw_image_features.device)
@@ -82,9 +84,9 @@ class MemoryManager(nn.Module):
         wm = self.working_memory
 
         anchors = self.working_memory.current_anchor
-        if anchors is None:
-            self._route_step += 1
-            return None
+        # if anchors is None:
+            # self._route_step += 1
+            # return None
 
         if isinstance(anchors, (list, tuple)):
             batch_size = len(anchors)
@@ -94,7 +96,7 @@ class MemoryManager(nn.Module):
                 batch_size = int(wm.M_wenv.shape[0])
             else:
                 batch_size = 1
-            anchors = [anchors]
+            anchors = [anchors] if anchors is not None else [None for _ in range(batch_size)]
 
         # Ensure per-batch storages/state match current batch size.
         if len(self.task_graph) != batch_size:
@@ -119,7 +121,7 @@ class MemoryManager(nn.Module):
         # 任务关联度判断
         # 分数越高，表示与当前任务越相关
         # Score is mapped to [0, 1] for thresholding.
-        import pdb; pdb.set_trace()
+        #import pdb; pdb.set_trace()
         # 检查一下instr和env是不是想要的
 
         # ---------- PDB manual debug (copy/paste into pdb) ----------
@@ -183,7 +185,17 @@ class MemoryManager(nn.Module):
             m_detail_i = wm.M_detail[i : i + 1] if isinstance(wm.M_detail, torch.Tensor) else wm.M_detail
 
             if route == "task":
-                self.task_graph[i].add_temporary_node(
+                if reason == "start_node":
+                    # First node in task memory: no edge.
+                    self.task_graph[i].initialize(
+                        anchor=anchor_i,
+                        m_sem=m_sem_i,
+                        m_env=m_env_i,
+                        m_act=None,
+                        type=True,  # True表示landmark节点
+                    )
+                else:
+                    self.task_graph[i].add_temporary_node(
                     anchor=anchor_i,
                     m_sem=m_sem_i,
                     m_env=m_env_i,
@@ -230,5 +242,125 @@ class MemoryManager(nn.Module):
 
         return None
 
-    def retrieve_memory(self, anchor: Anchor, top_k: int) -> list[Any]:
-        pass
+    def retrieve_memory(
+        self,
+        top_k: int = 4,
+        w_env: float = 0.6,
+        w_sem: float = 0.4,
+    ) -> torch.Tensor:
+        wm = self.working_memory
+        if wm is None or wm.M_wsem is None:
+            raise ValueError("Working memory is empty; cannot retrieve.")
+        
+        device = wm.M_wsem.device
+        dtype = wm.M_wsem.dtype
+        q_sem = wm.M_wsem
+        B, n_sem, D = q_sem.shape
+        q_env = F.normalize(wm.M_wenv.mean(dim=1), p=2, dim=-1)  # [B, D]
+        if q_env.shape[0] != B:
+            raise ValueError(f"Working memory env batch size mismatch: q_env.shape[0] = {q_env.shape[0]} vs q_sem.shape[0] = {B}")
+
+        if not hasattr(self, "_mem_retriever_initialized") or not self._mem_retriever_initialized:
+            self._mem_cross_attn = nn.MultiheadAttention(
+                embed_dim=D,
+                num_heads=4,
+                batch_first=True,
+            ).to(device=device, dtype=dtype)
+            self._mem_retriever_initialized = True
+            self._ln_q = nn.LayerNorm(D).to(device=device, dtype=dtype)
+            self._ln_kv = nn.LayerNorm(D).to(device=device, dtype=dtype)
+            # Gate maps concat([q, ctx]) -> gate in [0,1] per hidden dim
+            self._gate_proj = nn.Linear(2 * D, D).to(device=device, dtype=dtype)
+
+        mem_tokens_per_batch: list[torch.Tensor] = []   # 储存一个batch里所有样本的记忆token
+        for i in range(B):
+            '''给task_memory的node打分'''
+            node_scores: list[tuple[float, int]] = []
+            for node_id, node in enumerate(self.task_graph[i].nodes):
+                if node is None or len(node.M_sem) == 0:
+                    continue
+                
+                node_sem_t = node.M_sem[-1]
+                if not isinstance(node_sem_t, torch.Tensor):
+                    continue
+                # node_sem_t is expected ~ [1, n_sem, D]
+                if node_sem_t.dim() == 3:
+                    node_sem_vec = node_sem_t.mean(dim=1)  # [1, D]
+                elif node_sem_t.dim() == 2:
+                    node_sem_vec = node_sem_t  # [1, D] or [D,?] (unlikely)
+                else:
+                    node_sem_vec = node_sem_t.unsqueeze(0)
+                node_sem_vec = F.normalize(node_sem_vec, p=2, dim=-1).squeeze(0)  # [D]
+
+                q_sem_vec = F.normalize(q_sem[i].mean(dim=0), p=2, dim=-1)  # [D]
+                sem_sim = float(torch.dot(q_sem_vec, node_sem_vec).item())
+
+                env_sim = 0.0
+                if q_env is not None and len(node.M_env) > 0:
+                    node_env_t = node.M_env[-1]
+                    if isinstance(node_env_t, torch.Tensor):
+                        node_env_vec = node_env_t.mean(dim=1)  # [1,D]
+                        node_env_vec = F.normalize(node_env_vec, p=2, dim=-1).squeeze(0)  # [D]
+                        env_sim = float(torch.sum(q_env[i] * node_env_vec).item())
+
+                score = w_env * env_sim + w_sem * sem_sim
+
+                node_scores.append((score, node_id))
+
+            if len(node_scores) == 0:
+                mem_tokens_per_batch.append(torch.zeros(0, D, device=device, dtype=dtype))
+                continue
+
+            node_scores.sort(key=lambda x: x[0], reverse=True)
+            k = min(int(top_k), len(node_scores))
+            topk_node_ids = [node_id for _, node_id in node_scores[:k]]
+
+            # Collect semantic tokens as K/V (flatten node tokens into a single sequence)
+            toks: list[torch.Tensor] = []   # 储存topk node的语义记忆
+            for node_id in topk_node_ids:
+                node = self.task_graph[i].nodes[node_id]
+                node_sem_t = node.M_sem[-1]
+                if not isinstance(node_sem_t, torch.Tensor):
+                    continue
+                node_tokens = node_sem_t.squeeze(0) # [n_sem, D]
+                if node_tokens.dim() != 2 or node_tokens.shape[-1] != D:
+                    continue
+                toks.append(node_tokens.to(device=device, dtype=dtype))
+
+            if len(toks) == 0:
+                mem_tokens_per_batch.append(torch.zeros(0, D, device=device, dtype=dtype))
+            else:
+                mem_tokens_per_batch.append(torch.cat(toks, dim=0))  # [L_mem_i, D]
+
+        # If no batch has any memory tokens, return original semantic tokens
+        max_L = max(t.shape[0] for t in mem_tokens_per_batch)
+        if max_L == 0:
+            return q_sem
+
+        # Pad to [B, max_L, D] with key_padding_mask
+        mem_kv = torch.zeros(B, max_L, D, device=device, dtype=dtype)
+        key_padding_mask = torch.ones(B, max_L, device=device, dtype=torch.bool)  # True = pad
+        for i in range(B):
+            L_i = mem_tokens_per_batch[i].shape[0]
+            if L_i > 0:
+                mem_kv[i, :L_i] = mem_tokens_per_batch[i]
+                key_padding_mask[i, :L_i] = False
+
+        # ---------- Cross-attention + gating fusion ----------
+        q_norm = self._ln_q(q_sem)
+        kv_norm = self._ln_kv(mem_kv)
+
+        ctx, _ = self._mem_cross_attn(
+            query=q_norm,           # [B, n_sem, D]
+            key=kv_norm,            # [B, L, D]
+            value=kv_norm,          # [B, L, D]
+            key_padding_mask=key_padding_mask,
+            need_weights=False,
+        )  # [B, n_sem, D]
+
+        # Token-wise gate: keep q_sem as the base, inject memory context selectively.
+        gate = torch.sigmoid(self._gate_proj(torch.cat([q_sem, ctx], dim=-1)))  # [B, n_sem, D]
+        fused_sem = q_sem + gate * ctx  # [B, n_sem, D]
+
+        return fused_sem
+            

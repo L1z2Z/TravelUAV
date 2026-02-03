@@ -10,18 +10,18 @@ if TYPE_CHECKING:
 def is_close(anchor1: Anchor, anchor2: list[Anchor]) -> bool:
     if len(anchor2) == 0:
         raise ValueError("anchor2 must be a non-empty list of Anchor")
-    
+    # TODO:选score最高的两个anchor进行距离计算
     p1 = anchor1.location_as_tensor()
-    p2 = torch.stack([a.location_as_tensor() for a in anchor2], dim=0).mean(dim=0)
+    p2 = torch.stack([a.location_as_tensor() for a in anchor2[:2]], dim=0).mean(dim=0)  # 取前两个anchor的均值作为位置
     d = torch.norm(p1 - p2).item()
     return d < 10
 
 def distance(anchor1: list[Anchor], anchor2: list[Anchor]) -> float:
     if len(anchor1) == 0 or len(anchor2) == 0:
         raise ValueError("anchor1 and anchor2 must be non-empty lists of Anchor")
-    
-    p1 = torch.stack([a.location_as_tensor() for a in anchor1], dim=0).mean(dim=0)
-    p2 = torch.stack([a.location_as_tensor() for a in anchor2], dim=0).mean(dim=0)
+    # TODO:选score最高的两个anchor进行距离计算
+    p1 = torch.stack([a.location_as_tensor() for a in anchor1[:2]], dim=0).mean(dim=0)  # 取前两个anchor的均值作为位置
+    p2 = torch.stack([a.location_as_tensor() for a in anchor2[:2]], dim=0).mean(dim=0)  # 取前两个anchor的均值作为位置
     d = torch.norm(p1 - p2).item()
     return d
 
